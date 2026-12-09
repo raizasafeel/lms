@@ -1,12 +1,14 @@
 /**
  * The Feedback entry shows only during a running trial on a Frappe Cloud v2
- * site with telemetry on. The dialog renders the content it is given, sends
- * stable reason keys to Pulse, and emails Frappe support what went wrong, or
- * links to the helpdesk when the site cannot send email.
+ * site, telemetry on or off. The dialog renders the content it is given, sends
+ * stable reason keys to Frappe through the framework (Pulse gets a copy), and
+ * emails Frappe support what went wrong, or links to the helpdesk when the
+ * site cannot send email.
  */
 import { flushPromises, mount } from '@vue/test-utils'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { nextTick } from 'vue'
+import TrialFeedbackModal from '@/components/Modals/TrialFeedbackModal.vue'
 
 const capture = vi.hoisted(() => vi.fn())
 const state = vi.hoisted(() => ({
@@ -24,6 +26,15 @@ vi.mock('frappe-ui', async (importOriginal) => ({
 	...(await importOriginal<typeof import('frappe-ui')>()),
 	call: support.call,
 	createResource: () => ({ data: support.canEmail }),
+}))
+// The real editor is Tiptap; a textarea stands in for what it emits
+vi.mock('@/components/RichTextEditor.vue', () => ({
+	default: {
+		props: ['placeholder'],
+		emits: ['change'],
+		template:
+			'<textarea :placeholder="placeholder" @input="$emit(\'change\', $event.target.value)" />',
+	},
 }))
 vi.mock('@/composables/cloudSettings', () => ({
 	hasCloudSettings: () => state.cloud,
@@ -64,9 +75,9 @@ describe('useCanSendTrialFeedback', () => {
 		expect(result.value).toBe(false)
 	})
 
-	it('is false without telemetry', async () => {
+	it('stays on with telemetry off', async () => {
 		state.telemetry = false
-		expect((await canSend()).result.value).toBe(false)
+		expect((await canSend()).result.value).toBe(true)
 	})
 
 	it('is false off Frappe Cloud v2', async () => {
@@ -105,24 +116,11 @@ describe('TrialFeedbackModal', () => {
 	}
 
 	async function mountModal() {
-		vi.resetModules()
-		const { default: TrialFeedbackModal } = await import(
-			'@/components/Modals/TrialFeedbackModal.vue'
-		)
 		return mount(TrialFeedbackModal, {
 			props: { content, modelValue: true },
 			global: {
 				mocks: { __: (s: string) => s },
-				stubs: {
-					Dialog: { template: '<div><slot /></div>' },
-					// The real editor is Tiptap; a textarea stands in for what it emits
-					RichTextEditor: {
-						props: ['placeholder'],
-						emits: ['change'],
-						template:
-							'<textarea :placeholder="placeholder" @input="$emit(\'change\', $event.target.value)" />',
-					},
-				},
+				stubs: { Dialog: { template: '<div><slot /></div>' } },
 			},
 			attachTo: document.body,
 		})
@@ -136,19 +134,31 @@ describe('TrialFeedbackModal', () => {
 		wrapper.unmount()
 	})
 
-	it('sends the picked reason keys to Pulse', async () => {
+	it('sends the picked reason keys to Frappe, with a copy to Pulse', async () => {
 		capture.mockClear()
+		support.call.mockClear()
 		const wrapper = await mountModal()
-		window.dispatchEvent(new KeyboardEvent('keydown', { key: '2' }))
-		await nextTick()
-		window.dispatchEvent(
-			new KeyboardEvent('keydown', { key: 'Enter', ctrlKey: true })
+		await press('2')
+		await press('Enter', true)
+		await flushPromises()
+		const feedback = { reasons: ['second'], note: '', contact_requested: false }
+		expect(support.call).toHaveBeenCalledWith(
+			'frappe.integrations.frappe_providers.trial_feedback.submit_trial_feedback',
+			{ ...feedback, app: 'lms' }
 		)
-		expect(capture).toHaveBeenCalledWith('trial_feedback', {
-			reasons: ['second'],
-			note: '',
-			contact_requested: false,
-		})
+		expect(capture).toHaveBeenCalledWith('trial_feedback', feedback)
+		wrapper.unmount()
+	})
+
+	it('keeps the dialog open when the feedback cannot be sent', async () => {
+		capture.mockClear()
+		support.call.mockRejectedValueOnce(new Error('offline'))
+		const wrapper = await mountModal()
+		await press('2')
+		await press('Enter', true)
+		await flushPromises()
+		expect(capture).not.toHaveBeenCalled()
+		expect(wrapper.text()).not.toContain('Thanks')
 		wrapper.unmount()
 	})
 
@@ -174,6 +184,35 @@ describe('TrialFeedbackModal', () => {
 			note: '',
 			contact_requested: false,
 		})
+		expect(wrapper.text()).toContain('Support will reply')
+		wrapper.unmount()
+	})
+
+	it('retries only what did not go through', async () => {
+		capture.mockClear()
+		support.call.mockClear()
+		support.canEmail = true
+		const wrapper = await mountModal()
+		await press('3')
+		await press('Enter', true)
+		await wrapper
+			.find('textarea[placeholder="Issue"]')
+			.setValue('<p>It broke</p>')
+		support.call
+			.mockResolvedValueOnce(undefined)
+			.mockRejectedValueOnce(new Error('mail down'))
+		await press('Enter', true)
+		await flushPromises()
+		expect(wrapper.text()).not.toContain('Back')
+		await press('Enter', true)
+		await flushPromises()
+		const methods = support.call.mock.calls.map(([method]) => method)
+		expect(methods).toEqual([
+			'frappe.integrations.frappe_providers.trial_feedback.submit_trial_feedback',
+			'lms.lms.trial_feedback.email_support',
+			'lms.lms.trial_feedback.email_support',
+		])
+		expect(capture).toHaveBeenCalledTimes(1)
 		expect(wrapper.text()).toContain('Support will reply')
 		wrapper.unmount()
 	})
